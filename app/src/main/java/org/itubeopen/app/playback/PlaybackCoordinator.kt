@@ -43,6 +43,7 @@ data class PlaybackUiState(
     val currentIndex: Int = -1,
     val isPlaying: Boolean = false,
     val isLoading: Boolean = false,
+    val hasRenderedVideoFrame: Boolean = false,
     val isHdQuality: Boolean = false,
     val isPlayingFromCache: Boolean = false,
     val positionMs: Long = 0L,
@@ -87,6 +88,10 @@ class PlaybackCoordinator(
     private var sleepTimerJob: Job? = null
 
     private val playerListener = object : Player.Listener {
+        override fun onRenderedFirstFrame() {
+            _uiState.update { it.copy(hasRenderedVideoFrame = true) }
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _uiState.update { it.copy(isPlaying = isPlaying) }
         }
@@ -254,6 +259,7 @@ class PlaybackCoordinator(
             _uiState.update {
                 it.copy(
                     isLoading = true,
+                    hasRenderedVideoFrame = false,
                     isHdQuality = isHd,
                     positionMs = 0L,
                     bufferedPositionMs = 0L,

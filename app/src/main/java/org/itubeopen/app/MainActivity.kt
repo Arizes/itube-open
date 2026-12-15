@@ -269,6 +269,7 @@ private fun ITubeRootScreen(
                 ITubeTab.PLAYER -> PlayerScreen(
                     state = playbackState,
                     player = exoPlayer,
+                    activeCacheProgress = playbackState.currentTrack?.videoId?.let { activeCacheProgress[it] },
                     isCurrentFavorite = playbackState.currentTrack?.videoId in favoriteIds,
                     bassLevel = settingsState.bassLevel,
                     trebleLevel = settingsState.trebleLevel,

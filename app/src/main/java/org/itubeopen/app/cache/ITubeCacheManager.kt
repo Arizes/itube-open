@@ -15,6 +15,7 @@ import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheSpan
 import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.ContentMetadata
+import androidx.media3.datasource.cache.ContentMetadataMutations
 import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -23,8 +24,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -36,10 +40,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.itubeopen.app.data.db.ITubeDao
 import java.io.File
 import java.io.InterruptedIOException
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 data class CacheCompletionEvent(
     val videoId: String,
@@ -51,17 +59,18 @@ data class CacheCompletionEvent(
 data class ActiveCacheProgress(
     val videoId: String,
     val cachedBytes: Long,
-    val totalBytes: Long
+    val totalBytes: Long,
+    val bytesPerSecond: Long = 0L
 ) {
     val fraction: Float
         get() = if (totalBytes > 0L) (cachedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
 }
 
 /**
- * Persistent media cache manager replacing iTube 3.8.10's local Socket proxy.
+ * High-speed persistent media cache manager replacing iTube 3.8.10's local Socket proxy.
  * Uses AndroidX Media3 SimpleCache stored in filesDir/media_cache with format-scoped stable keys
- * ("videoId:quality"), sole-writer CacheWriter jobs (no lock contention with ExoPlayer),
- * bounded concurrency, and zero-network offline playback.
+ * ("videoId:quality"), parallel multi-range chunked CacheWriters (up to 6 concurrent 1.5 MB
+ * range workers to bypass single-stream pacing), and zero-network offline playback.
  */
 @OptIn(UnstableApi::class)
 class ITubeCacheManager(
@@ -82,8 +91,8 @@ class ITubeCacheManager(
     )
 
     private val activeCacheJobs = ConcurrentHashMap<String, Job>()
-    private val activeWriters = ConcurrentHashMap<String, CacheWriter>()
-    private val writerSemaphore = Semaphore(permits = 2)
+    private val activeWriters = ConcurrentHashMap<String, MutableList<CacheWriter>>()
+    private val trackSemaphore = Semaphore(permits = 2)
 
     private val _cacheEvents = MutableSharedFlow<CacheCompletionEvent>(extraBufferCapacity = 16)
     val cacheEvents: SharedFlow<CacheCompletionEvent> = _cacheEvents.asSharedFlow()
@@ -105,7 +114,7 @@ class ITubeCacheManager(
         }
 
         override fun onSpanTouched(cache: Cache, oldSpan: CacheSpan, newSpan: CacheSpan) {
-            // Intentionally no-op: avoids spawning coroutines on every cached read
+            // No-op: avoids spawning coroutines on cached reads
         }
     }
 
@@ -132,11 +141,11 @@ class ITubeCacheManager(
 
     private fun createUpstreamFactory(): DataSource.Factory =
         OkHttpDataSource.Factory(okHttpClient)
-            .setUserAgent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
+            .setUserAgent(USER_AGENT)
 
     /**
      * Read-only cache-first DataSource for ExoPlayer playback.
-     * CacheWriter is the sole writer to SimpleCache so playback and caching never fight over span locks.
+     * CacheWriter workers are the sole writers to SimpleCache so playback and caching never fight over locks.
      */
     fun createPlaybackDataSourceFactory(): DataSource.Factory {
         return CacheDataSource.Factory()
@@ -147,7 +156,7 @@ class ITubeCacheManager(
     }
 
     /**
-     * Dedicated writer CacheDataSource factory with FLAG_BLOCK_ON_CACHE for CacheWriter.
+     * Dedicated writer CacheDataSource factory with FLAG_BLOCK_ON_CACHE for parallel CacheWriters.
      */
     private fun createWriterDataSourceFactory(): CacheDataSource.Factory {
         return CacheDataSource.Factory()
@@ -156,14 +165,13 @@ class ITubeCacheManager(
             .setCacheWriteDataSinkFactory(
                 CacheDataSink.Factory()
                     .setCache(simpleCache)
-                    .setFragmentSize(CacheDataSink.DEFAULT_FRAGMENT_SIZE)
+                    .setFragmentSize(CHUNK_SIZE_BYTES)
             )
             .setFlags(CacheDataSource.FLAG_BLOCK_ON_CACHE or CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
     }
 
     /**
      * Strictly offline cache-only DataSource factory (upstream = null).
-     * Guarantees instant offline playback without waiting for network timeouts.
      */
     fun createOfflineOnlyDataSourceFactory(): DataSource.Factory {
         return CacheDataSource.Factory()
@@ -192,8 +200,34 @@ class ITubeCacheManager(
     }
 
     /**
-     * Runs an explicit Media3 CacheWriter in the background (bounded by writerSemaphore)
-     * so the full progressive stream reaches 100% cached status cleanly.
+     * Probes total content length via a tiny 1-byte Range GET (compatible with googlevideo.com
+     * and CDNs that reject HEAD requests). Returns total bytes if Range is supported, else -1L.
+     */
+    private fun probeRangeContentLength(streamUrl: String): Long {
+        return try {
+            val req = Request.Builder()
+                .url(streamUrl)
+                .header("User-Agent", USER_AGENT)
+                .header("Range", "bytes=0-0")
+                .build()
+            okHttpClient.newCall(req).execute().use { resp ->
+                if (resp.code == 206) {
+                    val contentRange = resp.header("Content-Range") ?: return -1L
+                    // Format: "bytes 0-0/12345678"
+                    val total = contentRange.substringAfter("/", "").toLongOrNull() ?: -1L
+                    if (total > 0L) total else -1L
+                } else {
+                    -1L
+                }
+            }
+        } catch (_: Exception) {
+            -1L
+        }
+    }
+
+    /**
+     * Caches a progressive stream at high speed using parallel 1.5 MB byte-range CacheWriters
+     * (up to 6 concurrent connections) directly into Media3 SimpleCache.
      */
     fun startBackgroundCaching(
         videoId: String,
@@ -210,49 +244,131 @@ class ITubeCacheManager(
         if (activeCacheJobs[cacheKey]?.isActive == true) return
 
         val job = scope.launch {
-            writerSemaphore.withPermit {
+            trackSemaphore.withPermit {
                 if (isFullyCached(cacheKey)) {
                     checkCompletion(cacheKey)
                     return@withPermit
                 }
 
+                val writersList = Collections.synchronizedList(mutableListOf<CacheWriter>())
+                activeWriters[cacheKey] = writersList
                 simpleCache.addListener(cacheKey, cacheListener)
-                var lastReportedPercent = -1
-                var writerRef: CacheWriter? = null
+
+                val startTimeMs = System.currentTimeMillis()
+                val lastReportedPercent = AtomicInteger(-1)
 
                 try {
-                    val dataSource = createWriterDataSourceFactory().createDataSource()
-                    val dataSpec = DataSpec.Builder()
-                        .setUri(Uri.parse(streamUrl))
-                        .setKey(cacheKey)
-                        .build()
+                    val totalLength = probeRangeContentLength(streamUrl)
+                    val uri = Uri.parse(streamUrl)
 
-                    val writer = CacheWriter(
-                        dataSource,
-                        dataSpec,
-                        ByteArray(64 * 1024)
-                    ) { requestLength, bytesCached, _ ->
-                        if (!hasEnoughDiskSpace(maxCacheSizeMb)) {
-                            writerRef?.cancel()
-                            return@CacheWriter
+                    if (totalLength > CHUNK_SIZE_BYTES) {
+                        // Record total content length upfront so SimpleCache knows exact completion boundary
+                        val mutations = ContentMetadataMutations()
+                        ContentMetadataMutations.setContentLength(mutations, totalLength)
+                        simpleCache.applyContentMetadataMutations(cacheKey, mutations)
+
+                        val ranges = buildList {
+                            var offset = 0L
+                            while (offset < totalLength) {
+                                val len = minOf(CHUNK_SIZE_BYTES, totalLength - offset)
+                                add(offset to len)
+                                offset += len
+                            }
                         }
-                        if (requestLength > 0L) {
-                            val pct = ((bytesCached * 100L) / requestLength).toInt().coerceIn(0, 100)
-                            if (pct != lastReportedPercent) {
-                                lastReportedPercent = pct
-                                _activeProgress.update { map ->
-                                    map + (videoId to ActiveCacheProgress(videoId, bytesCached, requestLength))
+
+                        val totalCachedAtomic = AtomicLong(
+                            simpleCache.getCachedBytes(cacheKey, 0L, totalLength).coerceAtLeast(0L)
+                        )
+                        val chunkSemaphore = Semaphore(permits = PARALLEL_CHUNKS)
+
+                        coroutineScope {
+                            ranges.map { (offset, chunkLen) ->
+                                async(Dispatchers.IO) {
+                                    chunkSemaphore.withPermit {
+                                        if (simpleCache.isCached(cacheKey, offset, chunkLen)) {
+                                            return@withPermit
+                                        }
+                                        if (!hasEnoughDiskSpace(maxCacheSizeMb)) {
+                                            return@withPermit
+                                        }
+                                        val ds = createWriterDataSourceFactory().createDataSource()
+                                        val spec = DataSpec.Builder()
+                                            .setUri(uri)
+                                            .setPosition(offset)
+                                            .setLength(chunkLen)
+                                            .setKey(cacheKey)
+                                            .build()
+
+                                        var prevChunkBytes = 0L
+                                        var writerRef: CacheWriter? = null
+                                        val writer = CacheWriter(
+                                            ds,
+                                            spec,
+                                            ByteArray(IO_BUFFER_BYTES)
+                                        ) { _, bytesCached, _ ->
+                                            if (!hasEnoughDiskSpace(maxCacheSizeMb)) {
+                                                writerRef?.cancel()
+                                                return@CacheWriter
+                                            }
+                                            val delta = (bytesCached - prevChunkBytes).coerceAtLeast(0L)
+                                            prevChunkBytes = bytesCached
+                                            val agg = totalCachedAtomic.addAndGet(delta).coerceAtMost(totalLength)
+                                            val pct = ((agg * 100L) / totalLength).toInt().coerceIn(0, 100)
+                                            if (pct != lastReportedPercent.getAndSet(pct)) {
+                                                val elapsedSec = ((System.currentTimeMillis() - startTimeMs) / 1000.0)
+                                                    .coerceAtLeast(0.25)
+                                                val speed = (agg / elapsedSec).toLong()
+                                                _activeProgress.update { map ->
+                                                    map + (videoId to ActiveCacheProgress(videoId, agg, totalLength, speed))
+                                                }
+                                            }
+                                        }
+                                        writerRef = writer
+                                        writersList.add(writer)
+                                        writer.cache()
+                                    }
+                                }
+                            }.awaitAll()
+                        }
+                    } else {
+                        // Small file or range-unsupported server: single-stream 256 KB buffered CacheWriter
+                        val ds = createWriterDataSourceFactory().createDataSource()
+                        val spec = DataSpec.Builder()
+                            .setUri(uri)
+                            .setKey(cacheKey)
+                            .build()
+
+                        var writerRef: CacheWriter? = null
+                        val writer = CacheWriter(
+                            ds,
+                            spec,
+                            ByteArray(IO_BUFFER_BYTES)
+                        ) { requestLength, bytesCached, _ ->
+                            if (!hasEnoughDiskSpace(maxCacheSizeMb)) {
+                                writerRef?.cancel()
+                                return@CacheWriter
+                            }
+                            if (requestLength > 0L) {
+                                val pct = ((bytesCached * 100L) / requestLength).toInt().coerceIn(0, 100)
+                                if (pct != lastReportedPercent.getAndSet(pct)) {
+                                    val elapsedSec = ((System.currentTimeMillis() - startTimeMs) / 1000.0)
+                                        .coerceAtLeast(0.25)
+                                    val speed = (bytesCached / elapsedSec).toLong()
+                                    _activeProgress.update { map ->
+                                        map + (videoId to ActiveCacheProgress(videoId, bytesCached, requestLength, speed))
+                                    }
                                 }
                             }
                         }
+                        writerRef = writer
+                        writersList.add(writer)
+                        writer.cache()
                     }
-                    writerRef = writer
-                    activeWriters[cacheKey] = writer
-                    writer.cache()
+
                     _totalCacheBytes.value = simpleCache.cacheSpace
                     checkCompletion(cacheKey)
                 } catch (e: CancellationException) {
-                    writerRef?.cancel()
+                    writersList.toList().forEach { it.cancel() }
                     throw e
                 } catch (_: InterruptedIOException) {
                     // Cancelled cleanly
@@ -279,7 +395,7 @@ class ITubeCacheManager(
                 .distinct()
 
             for (key in keysToRemove) {
-                activeWriters.remove(key)?.cancel()
+                activeWriters.remove(key)?.toList()?.forEach { it.cancel() }
                 activeCacheJobs.remove(key)?.cancelAndJoin()
                 runCatching { simpleCache.removeResource(key) }
             }
@@ -296,14 +412,10 @@ class ITubeCacheManager(
         }
     }
 
-    /**
-     * Deletes all cached media files while preserving song titles, history order, and playlists.
-     * Cancels and joins all active CacheWriters before removing resources.
-     */
     suspend fun clearAllCachedFiles() {
-        val writers = activeWriters.values.toList()
+        val allWriters = activeWriters.values.flatMap { it.toList() }
         activeWriters.clear()
-        writers.forEach { it.cancel() }
+        allWriters.forEach { it.cancel() }
 
         val jobs = activeCacheJobs.values.toList()
         activeCacheJobs.clear()
@@ -365,7 +477,7 @@ class ITubeCacheManager(
     }
 
     fun release() {
-        activeWriters.values.forEach { it.cancel() }
+        activeWriters.values.flatMap { it.toList() }.forEach { it.cancel() }
         activeWriters.clear()
         activeCacheJobs.values.forEach { it.cancel() }
         activeCacheJobs.clear()
@@ -374,6 +486,11 @@ class ITubeCacheManager(
     }
 
     companion object {
+        private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36"
+        private const val CHUNK_SIZE_BYTES = 1536L * 1024L // 1.5 MB per parallel range chunk
+        private const val IO_BUFFER_BYTES = 256 * 1024     // 256 KB read buffer per worker
+        private const val PARALLEL_CHUNKS = 6              // 6 parallel connections
+
         fun offlinePlaceholderUri(cacheKey: String): Uri =
             Uri.parse("itube://offline/${Uri.encode(cacheKey)}")
     }

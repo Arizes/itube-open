@@ -1,6 +1,8 @@
 package org.itubeopen.app
 
 import android.app.Application
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import org.itubeopen.app.cache.ITubeCacheManager
 import org.itubeopen.app.data.db.ITubeDatabase
@@ -32,7 +34,13 @@ class ITubeOpenApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        val dispatcher = Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 16
+        }
         okHttpClient = OkHttpClient.Builder()
+            .dispatcher(dispatcher)
+            .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .followRedirects(true)

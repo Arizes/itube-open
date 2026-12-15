@@ -76,6 +76,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import org.itubeopen.app.cache.ActiveCacheProgress
 import org.itubeopen.app.data.media.MediaTrack
 import org.itubeopen.app.data.media.formatDuration
 import org.itubeopen.app.data.media.formatDurationMs
@@ -92,6 +93,7 @@ import org.itubeopen.app.ui.theme.ITubeColors
 fun PlayerScreen(
     state: PlaybackUiState,
     player: ExoPlayer?,
+    activeCacheProgress: ActiveCacheProgress?,
     isCurrentFavorite: Boolean,
     bassLevel: Float,
     trebleLevel: Float,
@@ -177,13 +179,71 @@ fun PlayerScreen(
                     },
                     modifier = Modifier.fillMaxSize()
                 )
-            } else {
+            }
+
+            // Instant YouTube / video thumbnail preview until the first decoded video frame renders
+            // (and remains visible cleanly for audio-only streams or idle states)
+            if (currentTrack != null && !state.hasRenderedVideoFrame) {
+                if (currentTrack.thumbnailUrl.isNotBlank()) {
+                    AsyncImage(
+                        model = currentTrack.thumbnailUrl,
+                        contentDescription = currentTrack.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    // Subtle scrim so the FivePulse loader remains crisp over bright thumbnails
+                    if (state.isLoading) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.35f))
+                        )
+                    }
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.MusicNote,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.25f),
+                        modifier = Modifier.size(60.dp)
+                    )
+                }
+            } else if (currentTrack == null) {
                 Icon(
                     imageVector = Icons.Rounded.MusicNote,
                     contentDescription = null,
                     tint = Color.White.copy(alpha = 0.25f),
                     modifier = Modifier.size(60.dp)
                 )
+            }
+
+            // Live cache progress & speed badge in top-right corner of video preview
+            if (currentTrack != null) {
+                val badgeText = when {
+                    currentTrack.isCached || state.isPlayingFromCache -> "Cached"
+                    activeCacheProgress != null -> {
+                        val pct = (activeCacheProgress.fraction * 100).toInt()
+                        val mbps = activeCacheProgress.bytesPerSecond / (1024.0 * 1024.0)
+                        if (mbps >= 0.1) String.format("Caching %d%% • %.1f MB/s", pct, mbps)
+                        else "Caching $pct%"
+                    }
+                    else -> null
+                }
+                if (badgeText != null) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                            .background(Color.Black.copy(alpha = 0.68f), RoundedCornerShape(4.dp))
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = badgeText,
+                            color = if (badgeText == "Cached") ITubeColors.CachedRed else ITubeColors.AppBlue,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
             }
 
             if (state.isLoading) {
