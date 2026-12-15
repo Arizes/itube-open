@@ -1,6 +1,7 @@
 package org.itubeopen.app.ui
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
@@ -114,6 +115,28 @@ class ITubeViewModel(application: Application) : AndroidViewModel(application) {
 
     private var suggestionJob: Job? = null
     private var searchJob: Job? = null
+
+    init {
+        // Silently auto-populate any accessible legacy iTube/PlayTube cached videos into History
+        viewModelScope.launch {
+            val result = app.legacyImporter.autoScanLegacyDirectories()
+            if (result.importedCount > 0) {
+                _appMessage.value = "Imported ${result.importedCount} legacy iTube cached videos"
+            }
+        }
+    }
+
+    fun importLegacyFolder(treeUri: Uri) {
+        viewModelScope.launch {
+            _appMessage.value = "Scanning legacy iTube folder..."
+            val result = app.legacyImporter.importFromDocumentTree(treeUri)
+            _appMessage.value = when {
+                result.importedCount > 0 -> "Imported ${result.importedCount} legacy iTube videos into History"
+                result.skippedCount > 0 -> "All ${result.skippedCount} videos were already imported"
+                else -> "No legacy iTube cached videos found in selected folder"
+            }
+        }
+    }
 
     fun selectTab(tab: ITubeTab) {
         _selectedTab.value = tab
@@ -392,11 +415,16 @@ class ITubeViewModel(application: Application) : AndroidViewModel(application) {
     // --- Settings & Cache Actions ---
     fun setCacheMode(enabled: Boolean) {
         settings.setCacheModeEnabled(enabled)
+        _appMessage.value = if (enabled) "Cache Mode ON (saves for offline)" else "Stream Only Mode (no caching)"
+    }
+
+    fun toggleCacheMode() {
+        setCacheMode(!settings.state.value.cacheModeEnabled)
     }
 
     fun setVideoQuality(quality: VideoQuality) {
         settings.setPreferredQuality(quality)
-        _appMessage.value = if (quality.maxHeight >= 720) "HD videos on (${quality.label})" else "HD videos off (360p)"
+        _appMessage.value = "Default quality set to ${quality.label}"
     }
 
     fun deleteAllCachedFiles() {

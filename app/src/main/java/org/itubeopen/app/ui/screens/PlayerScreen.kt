@@ -43,6 +43,8 @@ import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -78,6 +80,7 @@ import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import org.itubeopen.app.cache.ActiveCacheProgress
 import org.itubeopen.app.data.media.MediaTrack
+import org.itubeopen.app.data.media.StreamOption
 import org.itubeopen.app.data.media.formatDuration
 import org.itubeopen.app.data.media.formatDurationMs
 import org.itubeopen.app.playback.PlaybackUiState
@@ -94,9 +97,12 @@ fun PlayerScreen(
     state: PlaybackUiState,
     player: ExoPlayer?,
     activeCacheProgress: ActiveCacheProgress?,
+    cacheModeEnabled: Boolean,
     isCurrentFavorite: Boolean,
     bassLevel: Float,
     trebleLevel: Float,
+    onToggleCacheMode: () -> Unit,
+    onSelectQuality: (StreamOption) -> Unit,
     onTogglePlayPause: () -> Unit,
     onSeekTo: (Long) -> Unit,
     onPrev: () -> Unit,
@@ -116,6 +122,7 @@ fun PlayerScreen(
     var showLyricsOverlay by remember { mutableStateOf(false) }
     var showEqualizerCard by remember { mutableStateOf(false) }
     var showHeartRelatedDialog by remember { mutableStateOf(false) }
+    var showQualityMenu by remember { mutableStateOf(false) }
     var heartPulse by remember { mutableStateOf(false) }
 
     val heartScale by animateFloatAsState(
@@ -214,6 +221,73 @@ fun PlayerScreen(
                     tint = Color.White.copy(alpha = 0.25f),
                     modifier = Modifier.size(60.dp)
                 )
+            }
+
+            // Top-left quick controls: Quality Selector (144p..1080p+) & Cache Mode ON/OFF pill
+            if (currentTrack != null) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box {
+                        Box(
+                            modifier = Modifier
+                                .background(Color.Black.copy(alpha = 0.68f), RoundedCornerShape(4.dp))
+                                .clickable(enabled = state.availableQualities.isNotEmpty()) {
+                                    showQualityMenu = true
+                                }
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = if (state.availableQualities.isNotEmpty()) {
+                                    "${state.activeQualityLabel} ▾"
+                                } else {
+                                    state.activeQualityLabel
+                                },
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showQualityMenu,
+                            onDismissRequest = { showQualityMenu = false }
+                        ) {
+                            state.availableQualities.forEach { option ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (option.isMuxed) "${option.label} (Fast Cache)" else "${option.label} (HD Stream)",
+                                            color = if (option.label == state.activeQualityLabel) ITubeColors.AppBlue else ITubeColors.PrimaryText,
+                                            fontWeight = if (option.label == state.activeQualityLabel) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    onClick = {
+                                        showQualityMenu = false
+                                        onSelectQuality(option)
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .background(Color.Black.copy(alpha = 0.68f), RoundedCornerShape(4.dp))
+                            .clickable(onClick = onToggleCacheMode)
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = if (cacheModeEnabled) "Cache: ON" else "Stream Only",
+                            color = if (cacheModeEnabled) ITubeColors.AppBlue else Color.LightGray,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
             }
 
             // Live cache progress & speed badge in top-right corner of video preview

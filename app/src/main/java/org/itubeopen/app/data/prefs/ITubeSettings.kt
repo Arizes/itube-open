@@ -7,7 +7,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 enum class VideoQuality(val label: String, val maxHeight: Int) {
+    SD_144("144p", 144),
+    SD_240("240p", 240),
     SD_360("360p", 360),
+    SD_480("480p", 480),
     HD_720("720p", 720),
     FHD_1080("1080p", 1080);
 

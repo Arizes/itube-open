@@ -63,9 +63,19 @@ data class RemotePlaylistResult(
     val streamCount: Long
 )
 
+data class StreamOption(
+    val label: String,
+    val height: Int,
+    val videoUrl: String,
+    val audioUrl: String? = null,
+    val isMuxed: Boolean = true
+)
+
 data class ResolvedStream(
     val videoId: String,
     val streamUrl: String,
+    val audioUrl: String? = null,
+    val isMuxed: Boolean = true,
     val qualityLabel: String,
     val mimeType: String,
     val title: String,
@@ -73,6 +83,7 @@ data class ResolvedStream(
     val thumbnailUrl: String,
     val durationSeconds: Long,
     val viewCount: Long,
+    val availableQualities: List<StreamOption> = emptyList(),
     val relatedTracks: List<MediaTrack> = emptyList()
 )
 

@@ -5,6 +5,7 @@ import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import org.itubeopen.app.cache.ITubeCacheManager
+import org.itubeopen.app.cache.LegacyITubeImporter
 import org.itubeopen.app.data.db.ITubeDatabase
 import org.itubeopen.app.data.media.ItunesChartsProvider
 import org.itubeopen.app.data.media.NewPipeMediaProvider
@@ -22,6 +23,8 @@ class ITubeOpenApp : Application() {
     lateinit var settings: ITubeSettings
         private set
     lateinit var cacheManager: ITubeCacheManager
+        private set
+    lateinit var legacyImporter: LegacyITubeImporter
         private set
     lateinit var mediaProvider: NewPipeMediaProvider
         private set
@@ -49,6 +52,7 @@ class ITubeOpenApp : Application() {
         database = ITubeDatabase.getInstance(this)
         settings = ITubeSettings(this)
         cacheManager = ITubeCacheManager(this, okHttpClient, database.dao())
+        legacyImporter = LegacyITubeImporter(this, database.dao())
         mediaProvider = NewPipeMediaProvider(okHttpClient)
         chartsProvider = ItunesChartsProvider(okHttpClient)
         audioEffectsController = AudioEffectsController()

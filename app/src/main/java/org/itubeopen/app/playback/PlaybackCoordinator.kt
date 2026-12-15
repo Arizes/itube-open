@@ -10,7 +10,9 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -32,7 +34,9 @@ import org.itubeopen.app.cache.ITubeCacheManager
 import org.itubeopen.app.data.db.ITubeDao
 import org.itubeopen.app.data.media.MediaTrack
 import org.itubeopen.app.data.media.NewPipeMediaProvider
+import org.itubeopen.app.data.media.StreamOption
 import org.itubeopen.app.data.prefs.ITubeSettings
+import org.itubeopen.app.data.prefs.VideoQuality
 
 enum class RepeatMode {
     OFF, ALL, ONE
@@ -46,6 +50,8 @@ data class PlaybackUiState(
     val hasRenderedVideoFrame: Boolean = false,
     val isHdQuality: Boolean = false,
     val isPlayingFromCache: Boolean = false,
+    val activeQualityLabel: String = "360p",
+    val availableQualities: List<StreamOption> = emptyList(),
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val bufferedPositionMs: Long = 0L,
@@ -286,9 +292,34 @@ class PlaybackCoordinator(
                 return@launch
             }
 
+            // 0. Imported legacy local file (file://) — plays 100% offline directly
+            if (track.sourceUrl.startsWith("file://")) {
+                val mediaItem = buildMediaItem(
+                    track = track,
+                    uri = Uri.parse(track.sourceUrl),
+                    cacheKey = "local:${track.videoId}"
+                )
+                val source = ProgressiveMediaSource.Factory(
+                    DefaultDataSource.Factory(context)
+                ).createMediaSource(mediaItem)
+
+                player.setMediaSource(source)
+                player.prepare()
+                player.playWhenReady = true
+                _uiState.update {
+                    it.copy(
+                        isPlayingFromCache = true,
+                        activeQualityLabel = "Imported",
+                        availableQualities = emptyList()
+                    )
+                }
+                return@launch
+            }
+
             // 1. Offline-first check: if ANY format of this videoId is 100% cached, play straight from SimpleCache!
             val fullyCachedKey = cacheManager.findFullyCachedKey(track.videoId, prefs.preferredQuality.label)
             if (fullyCachedKey != null) {
+                val cachedQual = fullyCachedKey.substringAfter(":", "360p")
                 val mediaItem = buildMediaItem(
                     track = track,
                     uri = ITubeCacheManager.offlinePlaceholderUri(fullyCachedKey),
@@ -301,7 +332,13 @@ class PlaybackCoordinator(
                 player.setMediaSource(source)
                 player.prepare()
                 player.playWhenReady = true
-                _uiState.update { it.copy(isPlayingFromCache = true) }
+                _uiState.update {
+                    it.copy(
+                        isPlayingFromCache = true,
+                        activeQualityLabel = cachedQual,
+                        availableQualities = emptyList()
+                    )
+                }
                 return@launch
             }
 
@@ -313,7 +350,7 @@ class PlaybackCoordinator(
             ) {
                 val quality = prefs.preferredQuality.label
                 val cacheKey = cacheManager.cacheKeyFor(track.videoId, quality)
-                playRemoteUrl(player, track, track.sourceUrl, cacheKey, quality)
+                playRemoteUrl(player, track, track.sourceUrl, null, cacheKey, quality)
                 return@launch
             }
 
@@ -346,12 +383,21 @@ class PlaybackCoordinator(
                     }
                     state.copy(
                         queue = updatedQueue,
+                        availableQualities = resolved.availableQualities,
+                        activeQualityLabel = resolved.qualityLabel,
                         relatedTracks = resolved.relatedTracks
                     )
                 }
 
                 val cacheKey = cacheManager.cacheKeyFor(enrichedTrack.videoId, resolved.qualityLabel)
-                playRemoteUrl(player, enrichedTrack, resolved.streamUrl, cacheKey, resolved.qualityLabel)
+                playRemoteUrl(
+                    player = player,
+                    track = enrichedTrack,
+                    streamUrl = resolved.streamUrl,
+                    audioUrl = resolved.audioUrl,
+                    cacheKey = cacheKey,
+                    qualityLabel = resolved.qualityLabel
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -374,8 +420,10 @@ class PlaybackCoordinator(
         player: ExoPlayer,
         track: MediaTrack,
         streamUrl: String,
+        audioUrl: String?,
         cacheKey: String,
-        qualityLabel: String
+        qualityLabel: String,
+        seekPositionMs: Long = 0L
     ) {
         val prefs = settings.state.value
         val canCache = prefs.cacheModeEnabled && cacheManager.hasEnoughDiskSpace(prefs.maxCacheSizeMb)
@@ -385,22 +433,42 @@ class PlaybackCoordinator(
             }
         }
 
-        val mediaItem = buildMediaItem(
+        val playbackFactory = cacheManager.createPlaybackDataSourceFactory()
+        val videoItem = buildMediaItem(
             track = track,
             uri = Uri.parse(streamUrl),
             cacheKey = cacheKey
         )
-        val source = ProgressiveMediaSource.Factory(
-            cacheManager.createPlaybackDataSourceFactory()
-        ).createMediaSource(mediaItem)
+        val videoSource = ProgressiveMediaSource.Factory(playbackFactory).createMediaSource(videoItem)
 
-        player.setMediaSource(source)
+        val finalSource = if (!audioUrl.isNullOrBlank()) {
+            val audioItem = buildMediaItem(
+                track = track,
+                uri = Uri.parse(audioUrl),
+                cacheKey = "${cacheKey}_audio"
+            )
+            val audioSource = ProgressiveMediaSource.Factory(playbackFactory).createMediaSource(audioItem)
+            MergingMediaSource(videoSource, audioSource)
+        } else {
+            videoSource
+        }
+
+        player.setMediaSource(finalSource)
+        if (seekPositionMs > 0L) {
+            player.seekTo(seekPositionMs)
+        }
         player.prepare()
         player.playWhenReady = true
-        _uiState.update { it.copy(isPlayingFromCache = false) }
+        _uiState.update {
+            it.copy(
+                isPlayingFromCache = false,
+                activeQualityLabel = qualityLabel,
+                isHdQuality = qualityLabel.removeSuffix("p").toIntOrNull()?.let { h -> h >= 720 } ?: false
+            )
+        }
 
-        // Start explicit background CacheWriter so the full track finishes caching reliably
-        if (canCache) {
+        // Only cache when Cache Mode is ON (when OFF, acts as a pure streaming YouTube player)
+        if (canCache && audioUrl.isNullOrBlank()) {
             cacheManager.startBackgroundCaching(
                 videoId = track.videoId,
                 quality = qualityLabel,
@@ -408,6 +476,29 @@ class PlaybackCoordinator(
                 maxCacheSizeMb = prefs.maxCacheSizeMb
             )
         }
+    }
+
+    /**
+     * Switches video quality live mid-playback without losing current position.
+     */
+    fun selectStreamQuality(option: StreamOption) {
+        val player = _playerFlow.value ?: return
+        val track = _uiState.value.currentTrack ?: return
+        val resumePos = player.currentPosition.coerceAtLeast(0L)
+        VideoQuality.fromLabel(option.label).let { q ->
+            if (q.label == option.label) settings.setPreferredQuality(q)
+        }
+        val cacheKey = cacheManager.cacheKeyFor(track.videoId, option.label)
+        playRemoteUrl(
+            player = player,
+            track = track,
+            streamUrl = option.videoUrl,
+            audioUrl = option.audioUrl,
+            cacheKey = cacheKey,
+            qualityLabel = option.label,
+            seekPositionMs = resumePos
+        )
+        _uiState.update { it.copy(toastMessage = "Switched to ${option.label}") }
     }
 
     private fun buildMediaItem(track: MediaTrack, uri: Uri, cacheKey: String): MediaItem {

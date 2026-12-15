@@ -292,7 +292,8 @@ fun SettingsDialog(
     onClearHistory: () -> Unit,
     onClearSearchHistory: () -> Unit,
     onClearFavorites: () -> Unit,
-    onOpenSleepTimer: () -> Unit
+    onOpenSleepTimer: () -> Unit,
+    onImportLegacyVideos: () -> Unit
 ) {
     var showDeleteCacheConfirm by remember { mutableStateOf(false) }
 
@@ -348,16 +349,19 @@ fun SettingsDialog(
 
                 item {
                     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
-                        Text("Video Resolution (HD)", fontSize = 15.sp, color = ITubeColors.PrimaryText)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            VideoQuality.entries.forEach { q ->
-                                val active = settings.preferredQuality == q
-                                TextButton(onClick = { onSelectQuality(q) }) {
-                                    Text(
-                                        text = q.label,
-                                        color = if (active) ITubeColors.AppBlue else ITubeColors.SecondaryText,
-                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
-                                    )
+                        Text("Default Video Quality", fontSize = 15.sp, color = ITubeColors.PrimaryText)
+                        val rows = VideoQuality.entries.chunked(3)
+                        rows.forEach { rowItems ->
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                rowItems.forEach { q ->
+                                    val active = settings.preferredQuality == q
+                                    TextButton(onClick = { onSelectQuality(q) }) {
+                                        Text(
+                                            text = q.label,
+                                            color = if (active) ITubeColors.AppBlue else ITubeColors.SecondaryText,
+                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -382,6 +386,10 @@ fun SettingsDialog(
                 }
 
                 item {
+                    SettingsActionRow("Import Legacy iTube Videos", ITubeColors.AppBlue) {
+                        onDismiss()
+                        onImportLegacyVideos()
+                    }
                     SettingsActionRow("Sleep Timer", ITubeColors.PrimaryText) {
                         onDismiss()
                         onOpenSleepTimer()

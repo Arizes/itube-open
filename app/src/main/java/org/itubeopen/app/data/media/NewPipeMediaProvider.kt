@@ -164,24 +164,56 @@ class NewPipeMediaProvider(private val client: OkHttpClient) {
 
         val info = StreamInfo.getInfo(ServiceList.YouTube, url)
 
-        // Prefer muxed progressive video+audio stream matching target height so Media3 SimpleCache
-        // caches the full playable file under a single stable cacheKey (matching iTube 3.8.10).
-        val muxed = info.videoStreams
-            .filter { !it.content.isNullOrBlank() && it.isUrl }
-            .sortedBy { kotlin.math.abs(parseHeight(it.resolution) - preferredQuality.maxHeight) }
-
-        val chosenVideo = muxed.firstOrNull()
-        val chosenAudio = info.audioStreams
+        val bestAudio = info.audioStreams
             .filter { !it.content.isNullOrBlank() && it.isUrl }
             .maxByOrNull { it.averageBitrate }
 
-        val streamUrl = chosenVideo?.content
-            ?: chosenAudio?.content
+        val optionsByHeight = linkedMapOf<Int, StreamOption>()
+
+        // 1. Progressive muxed video+audio streams (ideal for single-file caching)
+        info.videoStreams
+            .filter { !it.content.isNullOrBlank() && it.isUrl }
+            .forEach { vs ->
+                val h = parseHeight(vs.resolution)
+                optionsByHeight[h] = StreamOption(
+                    label = "${h}p",
+                    height = h,
+                    videoUrl = vs.content,
+                    audioUrl = null,
+                    isMuxed = true
+                )
+            }
+
+        // 2. Adaptive high-res video-only streams (480p, 720p, 1080p, 1440p, 2160p) paired with bestAudio
+        if (bestAudio != null) {
+            info.videoOnlyStreams
+                .filter { !it.content.isNullOrBlank() && it.isUrl }
+                .sortedByDescending { it.bitrate }
+                .forEach { vs ->
+                    val h = parseHeight(vs.resolution)
+                    if (h !in optionsByHeight) {
+                        optionsByHeight[h] = StreamOption(
+                            label = "${h}p",
+                            height = h,
+                            videoUrl = vs.content,
+                            audioUrl = bestAudio.content,
+                            isMuxed = false
+                        )
+                    }
+                }
+        }
+
+        val sortedOptions = optionsByHeight.values.sortedBy { it.height }
+        val chosenOption = sortedOptions
+            .minByOrNull { kotlin.math.abs(it.height - preferredQuality.maxHeight) }
+
+        val streamUrl = chosenOption?.videoUrl
+            ?: bestAudio?.content
             ?: info.hlsUrl
             ?: throw IllegalStateException("No playable stream found for $videoIdOrUrl")
 
-        val qualityLabel = chosenVideo?.resolution ?: "audio"
-        val mimeType = chosenVideo?.format?.mimeType ?: chosenAudio?.format?.mimeType ?: "video/mp4"
+        val qualityLabel = chosenOption?.label ?: "audio"
+        val mimeType = "video/mp4"
         val related = info.relatedItems
             .filterIsInstance<StreamInfoItem>()
             .mapNotNull { it.toMediaTrack() }
@@ -190,6 +222,8 @@ class NewPipeMediaProvider(private val client: OkHttpClient) {
         ResolvedStream(
             videoId = info.id.ifBlank { extractVideoId(url) },
             streamUrl = streamUrl,
+            audioUrl = chosenOption?.audioUrl,
+            isMuxed = chosenOption?.isMuxed ?: true,
             qualityLabel = qualityLabel,
             mimeType = mimeType,
             title = info.name.orEmpty(),
@@ -197,6 +231,7 @@ class NewPipeMediaProvider(private val client: OkHttpClient) {
             thumbnailUrl = info.thumbnails.lastOrNull()?.url.orEmpty(),
             durationSeconds = info.duration.coerceAtLeast(0L),
             viewCount = info.viewCount.coerceAtLeast(0L),
+            availableQualities = sortedOptions,
             relatedTracks = related
         )
     }

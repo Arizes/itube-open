@@ -75,6 +75,14 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { /* optional on API 33+ */ }
 
+    private val legacyFolderPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importLegacyFolder(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -93,6 +101,7 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onShareTrack = { track -> shareTrack(track) },
+                    onImportLegacyVideos = { legacyFolderPickerLauncher.launch(null) },
                     onMoveToBackground = { moveTaskToBack(true) },
                     onExitApp = {
                         viewModel.playback.stopAndRelease()
@@ -144,6 +153,7 @@ private fun ITubeRootScreen(
     viewModel: ITubeViewModel,
     onOrientationLockChanged: (Boolean) -> Unit,
     onShareTrack: (MediaTrack) -> Unit,
+    onImportLegacyVideos: () -> Unit,
     onMoveToBackground: () -> Unit,
     onExitApp: () -> Unit
 ) {
@@ -270,9 +280,12 @@ private fun ITubeRootScreen(
                     state = playbackState,
                     player = exoPlayer,
                     activeCacheProgress = playbackState.currentTrack?.videoId?.let { activeCacheProgress[it] },
+                    cacheModeEnabled = settingsState.cacheModeEnabled,
                     isCurrentFavorite = playbackState.currentTrack?.videoId in favoriteIds,
                     bassLevel = settingsState.bassLevel,
                     trebleLevel = settingsState.trebleLevel,
+                    onToggleCacheMode = viewModel::toggleCacheMode,
+                    onSelectQuality = viewModel.playback::selectStreamQuality,
                     onTogglePlayPause = viewModel.playback::togglePlayPause,
                     onSeekTo = viewModel.playback::seekTo,
                     onPrev = viewModel.playback::skipPrevious,
@@ -344,7 +357,8 @@ private fun ITubeRootScreen(
             onClearHistory = viewModel::clearAllHistory,
             onClearSearchHistory = viewModel::clearSearchHistory,
             onClearFavorites = viewModel::clearFavorites,
-            onOpenSleepTimer = { showSleepTimerDialog = true }
+            onOpenSleepTimer = { showSleepTimerDialog = true },
+            onImportLegacyVideos = onImportLegacyVideos
         )
     }
 
