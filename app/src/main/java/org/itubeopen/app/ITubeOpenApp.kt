@@ -52,7 +52,7 @@ class ITubeOpenApp : Application() {
         database = ITubeDatabase.getInstance(this)
         settings = ITubeSettings(this)
         cacheManager = ITubeCacheManager(this, okHttpClient, database.dao())
-        legacyImporter = LegacyITubeImporter(this, database.dao())
+        legacyImporter = LegacyITubeImporter(this, database.dao(), okHttpClient)
         mediaProvider = NewPipeMediaProvider(okHttpClient)
         chartsProvider = ItunesChartsProvider(okHttpClient)
         audioEffectsController = AudioEffectsController()

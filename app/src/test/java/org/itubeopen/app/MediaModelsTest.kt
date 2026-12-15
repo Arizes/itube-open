@@ -1,5 +1,6 @@
 package org.itubeopen.app
 
+import org.itubeopen.app.cache.LegacyITubeImporter
 import org.itubeopen.app.data.media.ITubeGenres
 import org.itubeopen.app.data.media.NewPipeMediaProvider
 import org.itubeopen.app.data.media.formatDuration
@@ -46,5 +47,13 @@ class MediaModelsTest {
             ),
             names
         )
+    }
+
+    @Test
+    fun `extractYouTubeIdFromName recognizes PlayTube ID filenames and duplicate suffixes`() {
+        assertEquals("-6NGAQ6UOyg", LegacyITubeImporter.extractYouTubeIdFromName("-6NGAQ6UOyg.mp4"))
+        assertEquals("41QFL4QB3NE", LegacyITubeImporter.extractYouTubeIdFromName("41QFL4QB3NE~2.mp4"))
+        assertEquals("0Ksw4aQLdHQ", LegacyITubeImporter.extractYouTubeIdFromName("0Ksw4aQLdHQ"))
+        assertEquals(null, LegacyITubeImporter.extractYouTubeIdFromName("My Favorite Song.mp4"))
     }
 }

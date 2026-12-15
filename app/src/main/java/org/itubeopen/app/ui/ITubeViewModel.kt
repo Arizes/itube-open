@@ -117,11 +117,18 @@ class ITubeViewModel(application: Application) : AndroidViewModel(application) {
     private var searchJob: Job? = null
 
     init {
-        // Silently auto-populate any accessible legacy iTube/PlayTube cached videos into History
+        // Silently auto-populate legacy iTube/PlayTube cached videos AND enrich existing imports
+        // with their real original YouTube song titles, artists, and thumbnails!
         viewModelScope.launch {
             val result = app.legacyImporter.autoScanLegacyDirectories()
-            if (result.importedCount > 0) {
-                _appMessage.value = "Imported ${result.importedCount} legacy iTube cached videos"
+            val enriched = app.legacyImporter.enrichExistingImportedVideos()
+            when {
+                result.importedCount > 0 -> {
+                    _appMessage.value = "Imported ${result.importedCount} legacy iTube cached videos"
+                }
+                enriched > 0 -> {
+                    _appMessage.value = "Restored titles & previews for $enriched imported videos"
+                }
             }
         }
     }

@@ -32,6 +32,9 @@ interface ITubeDao {
     @Query("SELECT * FROM videos WHERE is_cached = 1 ORDER BY cached_at DESC")
     fun observeCachedVideos(): Flow<List<VideoEntity>>
 
+    @Query("SELECT * FROM videos WHERE source_url LIKE 'file://%'")
+    suspend fun getAllImportedLocalVideos(): List<VideoEntity>
+
     @Query("SELECT COALESCE(SUM(cached_bytes), 0) FROM videos WHERE is_cached = 1")
     fun observeTotalCachedBytes(): Flow<Long>
 
